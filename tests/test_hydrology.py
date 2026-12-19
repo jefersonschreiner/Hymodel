@@ -102,3 +102,55 @@ def test_validation_errors():
         Stoch.ar_p(0, 0, 1, [0.5])
     with pytest.raises(ValueError):
         Stoch.ar_p(10, 0, -1, [0.5])
+
+
+# ---------------- init_value (continuation from observed data) ----------------
+def test_init_value_respects_physical_scale():
+    # anomaly of +150 with phi=0.7 -> first value expected around 50 + 0.7*150 = 155
+    first = [Stoch.ar_p(30, 50.0, 10.0, [0.7], init_value=[200.0], seed=s)[0]
+             for s in range(200)]
+    assert np.mean(first) == pytest.approx(155.0, abs=3.0)
+
+
+# ---------------- transform='log' ----------------
+def test_log_transform_is_positive_and_matches_moments():
+    x = Stoch.ar_p(40000, 10.0, 20.0, [0.6], seed=3, transform="log")
+    assert np.all(x > 0)
+    assert np.mean(x) == pytest.approx(10.0, rel=0.15)
+    assert np.std(x) == pytest.approx(20.0, rel=0.25)
+
+
+def test_log_transform_rejects_differencing_and_bad_mean():
+    with pytest.raises(ValueError):
+        Stoch.sarima(50, 10.0, 1.0, [0.3], [], [], [], 12, d=1, transform="log")
+    with pytest.raises(ValueError):
+        Stoch.ar_p(50, 10.0, 1.0, [0.3], transform="exp")
+
+
+# ---------------- input validation ----------------
+def test_fractional_n_steps_is_rejected_but_whole_float_accepted():
+    with pytest.raises(ValueError):
+        Stoch.ar_p(10.5, 0, 1, [0.5])
+    assert Stoch.ar_p(10.0, 0, 1, [0.5], seed=1).shape == (10,)
+    with pytest.raises(TypeError):
+        Stoch.ar_p("10", 0, 1, [0.5])
+
+
+# ---------------- fit_ar ----------------
+def test_fit_ar_recovers_parameters():
+    x = Stoch.ar_p(40000, 50.0, 8.0, [0.5, 0.2], seed=9)
+    fit = Stoch.fit_ar(x, p=2)
+    assert fit["mean"] == pytest.approx(50.0, abs=0.3)
+    assert fit["std_dev"] == pytest.approx(8.0, abs=0.1)
+    assert fit["ar_params"] == pytest.approx([0.5, 0.2], abs=0.03)
+    # the output can be fed straight back into ar_p
+    assert len(Stoch.ar_p(10, **fit, seed=1)) == 10
+
+
+def test_fit_ar_errors():
+    with pytest.raises(ValueError):
+        Stoch.fit_ar([1.0, 1.0, 1.0, 1.0, 1.0], p=1)     # constant
+    with pytest.raises(ValueError):
+        Stoch.fit_ar([1.0, 2.0], p=2)                     # too short
+    with pytest.raises(ValueError):
+        Stoch.fit_ar([1.0, np.nan, 3.0, 4.0], p=1)        # NaN

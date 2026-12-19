@@ -1,12 +1,85 @@
+# =====================================================================
+# Hymodel - .gitignore
+# Vai ao GitHub: hymodel/, tests/, examples/, docs/, pyproject.toml,
+# README.md, LICENSE, CHANGELOG.md, requirements.txt, .gitattributes
+# =====================================================================
+
+# --- Python: bytecode e caches -------------------------------------
 __pycache__/
 *.py[cod]
-*.egg-info/
+*$py.class
+*.so
+
+# --- Build / empacotamento -----------------------------------------
 build/
 dist/
-.pytest_cache/
+*.egg-info/
+*.egg
+.eggs/
+wheels/
+pip-wheel-metadata/
+
+# --- Ambientes virtuais --------------------------------------------
 .venv/
 venv/
+env/
+ENV/
 *_env/
+.conda/
+
+# --- Testes, cobertura e linters -----------------------------------
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+.mypy_cache/
+.ruff_cache/
+.dmypy.json
+.hypothesis/
+
+# --- Jupyter -------------------------------------------------------
+.ipynb_checkpoints/
+
+# --- Docs geradas (Sphinx) -----------------------------------------
+docs/_build/
+
+# --- IDE / editores ------------------------------------------------
 .vscode/
 .idea/
+*.code-workspace
+*.swp
+*~
+.spyproject/
+.spyderproject
+
+# --- Sistema operacional / OneDrive --------------------------------
 .DS_Store
+Thumbs.db
+desktop.ini
+~$*
+
+# --- Credenciais e segredos (HidroWeb: HIDROWEB_ID / HIDROWEB_PWD) --
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+secrets.*
+credentials.*
+*credenciais*
+
+# --- Dados baixados, cache e saídas --------------------------------
+# data/HIDROWEB/<estacao>/{01_RAW,02_SERIE,03_FIG,04_REL} é gerado
+# pelo examples/hidroweb_workflow.py e pode ser refeito a qualquer hora.
+data/
+outputs/
+*.log
+
+# --- Itens locais (confirmar com o Jeferson) -----------------------
+# Benchmarks de desenvolvimento
+99_BENCH/
+# Módulo monolítico antigo, substituído pelo pacote hymodel/
+/hymodel.py

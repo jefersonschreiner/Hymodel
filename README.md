@@ -8,7 +8,7 @@ Biblioteca Python para modelagem e simulação em recursos hídricos.
 
 | Módulo | Conteúdo | Situação |
 |---|---|---|
-| `hymodel.hydrology` | Geração de séries sintéticas estocásticas (AR, ARMA, SARIMA) | Disponível |
+| `hymodel.hydrology` | Séries sintéticas estocásticas (AR, ARMA, SARIMA); vazões mínimas e máximas (Qn,T), permanência (Qx%) e Qmld | Disponível |
 | `hymodel.analysis` | Métricas de desempenho (RMSE, NSE, KGE, PBIAS) e gráficos | Disponível |
 | `hymodel.common` | Constantes físicas, conversões de unidades e validação de entradas | Disponível |
 | `hymodel.hydraulics` | Condutos, canais, vertedores | Planejado |
@@ -68,6 +68,36 @@ Stoch.sarima(n_steps=240, mean=100.0, std_dev=15.0,
 
 Todos os métodos aceitam `init_value` (valores iniciais para continuar a partir de
 dados observados) e `seed` (inteiro ou `numpy.random.Generator`).
+
+### Vazões mínimas, permanência e Qmld
+
+```python
+import pandas as pd
+from hymodel.hydrology import Flow, to_csv
+
+# q: pandas.Series diária com DatetimeIndex (m³/s)
+f = Flow(q, start_month=10, min_days_per_year=350, station="65310000")
+
+q710 = f.min_flow(duration=7, return_period=10, dist="weibull", method="lmoments")
+q3010 = f.min_flow(30, 10, dist="lp3", method="moments")
+q95 = f.qx(95)                                    # série diária completa
+perm = f.flow_duration([90, 95, 98], mode="annual", stat="median")
+qmld = f.mean_flow(how="annual")
+
+to_csv([q710, q3010, perm, qmld], "resultados.csv")   # layout fixo (TABLE_COLUMNS)
+```
+
+| Parâmetro | Opções |
+|---|---|
+| `dist` (mínimas) | `weibull` (3p), `gumbel_min`, `gev_min`, `lognormal`, `lp3` |
+| `dist` (máximas) | `gumbel_max`, `gev`, `lognormal`, `lp3` |
+| `method` | `lmoments`, `moments`, `mle` |
+| `mode` (permanência) | `period` / `periodo`, `annual` / `anual` |
+| `interp` (permanência) | qualquer `method` de `numpy.quantile` (`linear`, `weibull`, `hazen`, ...) |
+
+O critério de falhas (`min_days_per_year`) e o início do ano hidrológico
+(`start_month`, `start_day`) podem ser definidos na instância ou em cada chamada.
+`lognormal` e `lp3` trabalham com ln(Q) e recusam amostras com Q <= 0.
 
 ### Métricas e gráficos
 

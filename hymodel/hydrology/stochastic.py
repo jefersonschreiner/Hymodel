@@ -2,16 +2,16 @@
 
 import warnings
 import numpy as np
-from ..common.validation import check_positive
+from scipy.linalg import toeplitz
+from ..common.validation import check_array, check_positive, check_positive_int
 
 __all__ = ["Stoch"]
 
 class Stoch:
-    "Stochastic Hydrological Models (Synthetic Time Series)"
+    # Stochastic Hydrological Models (Synthetic Time Series)
 
-    # ------------------------------------------------------------------
+    # -----------------------------------------------------------------------------
     # Internal helpers
-    # ------------------------------------------------------------------
     @staticmethod
     def _as_params(params):
         # Converts a list/array of coefficients to a 1-D float array.
@@ -62,12 +62,15 @@ class Stoch:
         return out
 
     @staticmethod
-    def _init_anomalies(init_value, order, mean):
+    def _init_anomalies(init_value, order, loc):
         # Returns the last `order` values of init_value as anomalies from the
-        # mean, or None when no valid initial condition was provided.
-        if init_value is None or order <= 0 or len(init_value) < order:
+        # location `loc`, or None when no valid initial condition was provided.
+        if init_value is None or order <= 0:
             return None
-        return np.asarray(init_value[-order:], dtype=float) - mean
+        init_value = np.atleast_1d(np.asarray(init_value, dtype=float))
+        if len(init_value) < order:
+            return None
+        return init_value[-order:] - loc
 
     @staticmethod
     def _burn_in(max_lag, y0):
@@ -106,28 +109,98 @@ class Stoch:
             series = series / sd * std_dev
         return series
 
-    # ------------------------------------------------------------------
-    # Generative Models
-    # ------------------------------------------------------------------
     @staticmethod
-    def ar_p(n_steps, mean, std_dev, ar_params, init_value=None, seed=None):
+    def _unit_sd(phi, theta, n=2000):
+        # Theoretical std of the ARMA process driven by unit-variance white
+        # noise, from its impulse response (psi-weights): sd = sqrt(sum psi^2).
+        # Returns NaN if the process is not stationary / not finite.
+        imp = np.zeros(n)
+        imp[0] = 1.0
+        with np.errstate(over="ignore", invalid="ignore"):
+            psi = Stoch._run_arma(phi, theta, imp)
+            sd = float(np.sqrt(np.sum(psi ** 2)))
+        return sd if np.isfinite(sd) and sd > 0 else float("nan")
+
+    @staticmethod
+    def _target(mean, std_dev, transform):
+        # Resolves the location/scale of the Gaussian-scale simulation and the
+        # function that maps it back to the original units.
+        #   transform=None  -> series is simulated directly in original units.
+        #   transform='log' -> series is simulated in log space and exponentiated,
+        #                      so every value is > 0 (log-normal marginal with
+        #                      the requested mean and std_dev).
+        if transform is None:
+            return mean, std_dev, (lambda y: y), (lambda x: x)
+        if transform == "log":
+            check_positive(mean, "mean (required for transform='log')")
+            s2 = np.log1p((std_dev / mean) ** 2)
+            loc = np.log(mean) - s2 / 2.0
+            return loc, float(np.sqrt(s2)), np.exp, np.log
+        raise ValueError("transform must be None or 'log'.")
+
+    @staticmethod
+    def _simulate(phi, theta, n_steps, mean, std_dev, init_value, seed,
+                  transform, noise=None):
+        # Shared engine for every generator. Returns (z, loc, back):
+        #   z    : zero-mean series with the requested scale (Gaussian scale)
+        #   loc  : location to add back
+        #   back : map from Gaussian scale to original units
+        loc, scale, back, forth = Stoch._target(mean, std_dev, transform)
+        p, q = len(phi), len(theta)
+
+        if init_value is not None and transform == "log":
+            init_value = forth(np.atleast_1d(np.asarray(init_value, dtype=float)))
+
+        y0 = Stoch._init_anomalies(init_value, p, loc)
+        sd_unit = None
+        if y0 is not None:
+            # The recursion runs on unit-variance noise, so the initial state
+            # (given in physical units) must be expressed on that same scale.
+            sd_unit = Stoch._unit_sd(phi, theta)
+            if np.isfinite(sd_unit):
+                y0 = y0 / scale * sd_unit
+            else:
+                warnings.warn("init_value ignored: the process is not stationary.")
+                y0, sd_unit = None, None
+
+        burn = Stoch._burn_in(max(p, q, 1), y0)
+
+        rng = np.random.default_rng(seed)
+        eps = noise(rng, burn + n_steps) if noise else rng.normal(0.0, 1.0, burn + n_steps)
+        centered = Stoch._run_arma(phi, theta, eps, y0)[burn:]
+
+        if sd_unit is None:
+            # Empirical correction: std matches the request exactly.
+            z = Stoch._rescale(centered, scale)
+        else:
+            # With an explicit initial state the series starts in a transient,
+            # so the empirical std is not representative: use the theoretical one.
+            z = centered / sd_unit * scale
+        return z, loc, back
+
+    # -----------------------------------------------------------------------------
+    # Generative Models
+    @staticmethod
+    def ar_p(n_steps, mean, std_dev, ar_params, init_value=None, seed=None,
+             transform=None):
         # Generate a synthetic series using a generic Autoregressive Model AR(p).
         # Generalizes the classic AR(1) formulation found in Bras & Rodriguez-Iturbe.
         #
         # ar_params: list/array [phi_1, ..., phi_p], where phi_1 is the lag-1
         # coefficient, phi_2 the lag-2 coefficient, etc.
+        # init_value: last observed values (physical units); the series continues
+        # from them. With it, std_dev is respected in expectation (not exactly).
         # seed: int, numpy Generator or None. Use it for reproducible series.
+        # transform: None (Gaussian) or 'log' (log-normal, strictly positive).
         #
         # Note: unlike the closed-form AR(1) noise factor (std_dev*sqrt(1-rho^2)),
         # there is no simple closed-form variance correction for a general AR(p).
         # Instead, we simulate on a demeaned series driven by unit white noise and
-        # rescale the result empirically to match the requested std_dev exactly
-        # (same strategy used in the arma() method).
+        # rescale the result to match the requested std_dev.
 
-        check_positive(n_steps, "n_steps")
+        n_steps = check_positive_int(n_steps, "n_steps")
         check_positive(std_dev, "std_dev")
         phi = Stoch._as_params(ar_params)
-        p = len(phi)
 
         if not Stoch._is_stationary(phi):
             warnings.warn(
@@ -136,17 +209,13 @@ class Stoch:
                 "the unit circle). The series may diverge."
             )
 
-        rng = np.random.default_rng(seed)
-        y0 = Stoch._init_anomalies(init_value, p, mean)
-        burn = Stoch._burn_in(max(p, 1), y0)
-
-        eps = rng.normal(0.0, 1.0, burn + n_steps)
-        centered = Stoch._run_arma(phi, np.zeros(0), eps, y0)[burn:]
-
-        return Stoch._rescale(centered, std_dev) + mean
+        z, loc, back = Stoch._simulate(phi, np.zeros(0), n_steps, mean, std_dev,
+                                       init_value, seed, transform)
+        return back(z + loc)
 
     @staticmethod
-    def ar_p_skewed(n_steps, mean, std_dev, ar_params, skewnesse, init_value=None, seed=None):
+    def ar_p_skewed(n_steps, mean, std_dev, ar_params, skewnesse, init_value=None,
+                    seed=None, transform=None):
         # Generate a synthetic series using a generic AR(p) model with skewed
         # (Wilson-Hilferty / Gamma-type) innovations.
         # Generalizes the classic AR(1)-skewed formulation found in
@@ -164,10 +233,9 @@ class Stoch:
         # requested `skewnesse` as p grows or as the AR structure becomes more
         # complex. Validate empirically (e.g. scipy.stats.skew) for your use case.
 
-        check_positive(n_steps, "n_steps")
+        n_steps = check_positive_int(n_steps, "n_steps")
         check_positive(std_dev, "std_dev")
         phi = Stoch._as_params(ar_params)
-        p = len(phi)
 
         if not Stoch._is_stationary(phi):
             warnings.warn(
@@ -175,45 +243,43 @@ class Stoch:
                 "stationarity condition. The series may diverge."
             )
 
-        rng = np.random.default_rng(seed)
-        y0 = Stoch._init_anomalies(init_value, p, mean)
-        burn = Stoch._burn_in(max(p, 1), y0)
-
-        # 1. Standard Gaussian noise (mean=0, var=1)
-        wn = rng.normal(0.0, 1.0, burn + n_steps)
-
-        # 2. Effective persistence measure used as a stand-in for AR(1)'s rho
+        # Effective persistence measure used as a stand-in for AR(1)'s rho
         rho_eff = float(np.sum(phi))
 
-        # 3. Noise skewness (Gamma E), approximated for AR(p)
+        # Noise skewness (Gamma E), approximated for AR(p)
         denom = 1 - rho_eff ** 2
         if abs(denom) < 1e-9:
             gamma_e = skewnesse
         else:
             gamma_e = skewnesse * ((1 - rho_eff ** 3) / denom ** 1.5)
 
-        # 4. Wilson-Hilferty transformation to obtain Gamma noise
-        # (skipped if the target is perfectly symmetric, to avoid division by zero)
-        if abs(gamma_e) < 10e-6:
-            e = wn
-        else:
-            e = (2 / gamma_e) * ((1 + (gamma_e * wn / 6) - (gamma_e ** 2 / 36)) ** 3) - (2 / gamma_e)
+        def skewed_noise(rng, size):
+            wn = rng.normal(0.0, 1.0, size)
+            # Wilson-Hilferty transformation to obtain Gamma noise
+            # (skipped if the target is perfectly symmetric, to avoid division by zero)
+            if abs(gamma_e) < 10e-6:
+                return wn
+            return ((2 / gamma_e)
+                    * ((1 + (gamma_e * wn / 6) - (gamma_e ** 2 / 36)) ** 3)
+                    - (2 / gamma_e))
 
-        # 5. AR(p) recursion driven by the skewed noise
-        centered = Stoch._run_arma(phi, np.zeros(0), e, y0)[burn:]
-
-        return Stoch._rescale(centered, std_dev) + mean
+        z, loc, back = Stoch._simulate(phi, np.zeros(0), n_steps, mean, std_dev,
+                                       init_value, seed, transform,
+                                       noise=skewed_noise)
+        return back(z + loc)
 
     @staticmethod
-    def arma(n_steps, mean, std_dev, ar_params, ma_params, init_value=None, seed=None):
+    def arma(n_steps, mean, std_dev, ar_params, ma_params, init_value=None,
+             seed=None, transform=None):
         # Generate a synthetic series using the ARMA(p, q) Model
         # Based on the classic Box-Jenkins formulation.
+        # The interaction between AR and MA parameters distorts the original
+        # variance, so the series is rescaled to the std_dev requested.
 
-        check_positive(n_steps, "n_steps")
+        n_steps = check_positive_int(n_steps, "n_steps")
         check_positive(std_dev, "std_dev")
         phi = Stoch._as_params(ar_params)
         theta = Stoch._as_params(ma_params)
-        p, q = len(phi), len(theta)
 
         if not Stoch._is_stationary(phi):
             warnings.warn(
@@ -221,21 +287,14 @@ class Stoch:
                 "condition. The series may diverge."
             )
 
-        rng = np.random.default_rng(seed)
-        y0 = Stoch._init_anomalies(init_value, p, mean)
-        burn = Stoch._burn_in(max(p, q, 1), y0)
-
-        eps = rng.normal(0.0, 1.0, burn + n_steps)
-        centered = Stoch._run_arma(phi, theta, eps, y0)[burn:]
-
-        # The interaction between AR and MA parameters distorts the original
-        # variance, so we rescale to the exact std_dev requested.
-        return Stoch._rescale(centered, std_dev) + mean
+        z, loc, back = Stoch._simulate(phi, theta, n_steps, mean, std_dev,
+                                       init_value, seed, transform)
+        return back(z + loc)
 
     @staticmethod
     def sarima(n_steps, mean, std_dev, ar_params, ma_params,
                seasonal_ar_params, seasonal_ma_params, seasonal_period,
-               d=0, D=0, init_value=None, seed=None):
+               d=0, D=0, init_value=None, seed=None, transform=None):
         # Generate a synthetic series using a Seasonal ARIMA(p,d,q)(P,D,Q)_s model
         # (Box-Jenkins multiplicative formulation).
         #
@@ -255,12 +314,14 @@ class Stoch:
         # (not as the exact long-run average), and `std_dev` refers to the
         # standard deviation of the underlying *stationary* ARMA component
         # before integration, not of the final integrated series.
+        # transform='log' is only available with d = D = 0.
 
-        check_positive(n_steps, "n_steps")
+        n_steps = check_positive_int(n_steps, "n_steps")
         check_positive(std_dev, "std_dev")
-        check_positive(seasonal_period, "seasonal_period")
+        s = check_positive_int(seasonal_period, "seasonal_period")
+        if transform is not None and (d or D):
+            raise ValueError("transform is only supported with d=0 and D=0.")
 
-        s = int(seasonal_period)
         ar_params = Stoch._as_params(ar_params)
         ma_params = Stoch._as_params(ma_params)
         seasonal_ar_params = Stoch._as_params(seasonal_ar_params)
@@ -275,7 +336,6 @@ class Stoch:
 
         phi = -ar_full[1:]
         theta = ma_full[1:]
-        ar_order, ma_order = len(phi), len(theta)
 
         if not Stoch._is_stationary(phi):
             warnings.warn(
@@ -283,23 +343,47 @@ class Stoch:
                 "the stationarity condition. The stationary component may diverge."
             )
 
-        rng = np.random.default_rng(seed)
-        y0 = Stoch._init_anomalies(init_value, ar_order, mean)
-        burn = Stoch._burn_in(max(ar_order, ma_order, 1), y0)
-
-        # 2. Multiplicative seasonal ARMA simulation (after burn-in)
-        eps = rng.normal(0.0, 1.0, burn + n_steps)
-        stationary_series = Stoch._run_arma(phi, theta, eps, y0)[burn:]
-
-        # 3. Empirical variance correction on the stationary component
-        stationary_series = Stoch._rescale(stationary_series, std_dev)
+        # 2-3. Multiplicative seasonal ARMA simulation with variance correction
+        z, loc, back = Stoch._simulate(phi, theta, n_steps, mean, std_dev,
+                                       init_value, seed, transform)
 
         # 4. Integrate: invert seasonal differencing D times, then regular differencing d times
-        integrated = stationary_series
+        integrated = z
         for _ in range(D):
             integrated = Stoch._seasonal_cumsum(integrated, s)
         for _ in range(d):
             integrated = np.cumsum(integrated)
 
         # 5. Add the mean/baseline level back
-        return integrated + mean
+        return back(integrated + loc)
+
+    # -----------------------------------------------------------------------------
+    # Parameter estimation
+    @staticmethod
+    def fit_ar(series, p=1):
+        # Estimates the parameters of an AR(p) model from an observed series
+        # using the Yule-Walker equations.
+        #
+        # Returns a dict with keys 'mean', 'std_dev' and 'ar_params', ready to be
+        # passed to ar_p:   Stoch.ar_p(500, **Stoch.fit_ar(q_obs, p=2), seed=1)
+        #
+        # The series must not contain NaN (fill or drop gaps first). For strongly
+        # seasonal data (monthly flows), remove the seasonal cycle first or use
+        # the seasonal parameters of sarima().
+        x = check_array(series, "series").ravel()
+        p = check_positive_int(p, "p")
+        n = len(x)
+        if n <= p + 1:
+            raise ValueError(f"series is too short ({n}) to fit an AR({p}).")
+
+        xc = x - x.mean()
+        r = np.array([np.dot(xc[k:], xc[:n - k]) / n for k in range(p + 1)])
+        if r[0] == 0:
+            raise ValueError("series is constant; cannot fit an AR model.")
+
+        phi = np.linalg.solve(toeplitz(r[:p]), r[1:p + 1])
+        return {
+            "mean": float(x.mean()),
+            "std_dev": float(np.sqrt(r[0])),
+            "ar_params": phi,
+        }
